@@ -1130,6 +1130,37 @@ class InputView(
     }
 
     /**
+     * 【Fix】新输入会话开始时清空顶部框文本（不做任何目标框回读）。
+     *
+     * 场景：设备开机后先在密码框输入 `666888999`，再切到另一个已有内容的普通文本框。
+     * 密码框期间顶部框显示的是明文缓存（`666888999`），而目标框只有掩码；
+     * 切框时 [FcitxInputMethodService.onStartInput] 只撤销了权威状态，
+     * 顶部框文本仍是旧密码明文，要等 [startInput] 的 post 里
+     * [syncFromTargetInputField] 回读目标框后才被替换，
+     * 于是用户看到"先闪现前一个密码框内容、随后瞬间被替换"。
+     *
+     * 这里在 `onStartInput` 阶段（主线程、无 Binder IPC）就把顶部框清空，
+     * 让旧会话内容不可能被看到；随后 [syncFromTargetInputField] 填充真实内容。
+     *
+     * 必须用 [isSyncing] 包裹：setText 会触发 afterTextChanged / onSelectionChanged，
+     * 若不屏蔽会反向调用 [syncToTargetInputField]，把空文本写进目标 App 输入框。
+     */
+    fun resetTopEditTextContent() {
+        val et = currentContentEditText
+        if (et.length() == 0 && et.selectionStart == 0) return
+        isSyncing = true
+        try {
+            et.setText("")
+            et.setSelection(0)
+            Timber.i("resetTopEditTextContent: top EditText cleared for new input session")
+        } catch (e: Exception) {
+            Timber.w("resetTopEditTextContent failed: ${e.message}")
+        } finally {
+            isSyncing = false
+        }
+    }
+
+    /**
      * 重置密码输入框状态，在切换到新的输入框时调用。
      *
      * 【Fix】密码框状态全部收敛到明文缓存（由 [FcitxInputMethodService.clearPasswordCache]
