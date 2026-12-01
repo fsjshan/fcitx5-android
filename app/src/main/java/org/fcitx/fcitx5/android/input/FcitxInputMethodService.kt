@@ -1601,6 +1601,11 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         // 【Fix】新的输入会话开始：撤销顶部框的光标权威状态，
         // 后续以目标 App 输入框上报的内容/光标为准。
         inputView?.clearTopEditTextAuthoritative()
+        // 【Fix】同时清空顶部框文本：上一个会话（尤其是密码框，顶部框显示明文）
+        // 的内容会残留到新会话，直到 InputView.startInput 的 post 里回读目标框
+        // 才被替换，表现为"切到新输入框时先闪现上一个输入框的内容"。
+        // 这里在主线程直接清空（无 Binder IPC），随后由 syncFromTargetInputField 填充。
+        inputView?.resetTopEditTextContent()
         Timber.d("onStartInput: initialSel=${selection.current}, restarting=$restarting")
         // wait until InputContext created/activated
         postFcitxJob {
