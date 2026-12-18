@@ -40,10 +40,12 @@ import androidx.autofill.inline.v1.InlineSuggestionUi
 import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.CapabilityFlags
 import org.fcitx.fcitx5.android.core.FcitxAPI
@@ -61,6 +63,7 @@ import org.fcitx.fcitx5.android.data.InputFeedbacks
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceProvider
+import org.fcitx.fcitx5.android.data.quickphrase.QuickPhraseManager
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.input.cursor.CursorRange
@@ -301,16 +304,44 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         }
         // 强制写入 pinyin 性能优化配置（首次或版本升级时）。
         // 通过版本号避免每次启动重复写入，也不会干扰用户之后在设置界面的手动修改。
-        // 当前版本 = 3：Prediction=False, PredictionSize=5, PageSize=5,
+        // 当前版本 = 5：Prediction=False, PredictionSize=5, PageSize=5,
         //              SpellEnabled=False, SymbolsEnabled=False, Number of sentence=1,
-        //              VAsQuickphrase=False（关闭 V 键触发快速输入）
-        val PINYIN_PERF_CONFIG_VERSION = 3
+        //              VAsQuickphrase=False（关闭 V 键触发快速输入）,
+        //              QuickPhraseKey=""（清空分号触发快速输入）,
+        //              QuickPhraseTriggerRegex 清空（关闭正则触发快速输入）
+        val PINYIN_PERF_CONFIG_VERSION = 5
         if (prefs.internal.pinyinPerfConfigVersion.getValue() < PINYIN_PERF_CONFIG_VERSION) {
             postFcitxJob {
                 applyPinyinPerfConfig()
             }
             prefs.internal.pinyinPerfConfigVersion.setValue(PINYIN_PERF_CONFIG_VERSION)
             Timber.i("[IMS] onCreate: scheduled pinyin perf config update to v$PINYIN_PERF_CONFIG_VERSION")
+        }
+        // 关闭快速输入（QuickPhrase）功能：禁用 quickphrase addon，并清空
+        // “快速输入编辑器”中的全部数据（内置 quickphrase.d 与用户自定义 quickphrase.d）。
+        val QUICK_PHRASE_CLEANUP_VERSION = 1
+        if (prefs.internal.quickPhraseCleanupVersion.getValue() < QUICK_PHRASE_CLEANUP_VERSION) {
+            postFcitxJob {
+                disableQuickPhraseAddon()
+                withContext(Dispatchers.IO) {
+                    QuickPhraseManager.clearAll()
+                }
+            }
+            prefs.internal.quickPhraseCleanupVersion.setValue(QUICK_PHRASE_CLEANUP_VERSION)
+            Timber.i("[IMS] onCreate: scheduled quickphrase cleanup to v$QUICK_PHRASE_CLEANUP_VERSION")
+        }
+        // 拼音优先：把 pinyin 调整到启用输入法列表首位并设为当前输入法，
+        // 保证默认优先级为 拼音 > English。
+        val PINYIN_PRIORITY_VERSION = 1
+        if (prefs.internal.pinyinPriorityVersion.getValue() < PINYIN_PRIORITY_VERSION) {
+            postFcitxJob {
+                applyPinyinPriority()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    SubtypeManager.syncWith(enabledIme())
+                }
+            }
+            prefs.internal.pinyinPriorityVersion.setValue(PINYIN_PRIORITY_VERSION)
+            Timber.i("[IMS] onCreate: scheduled pinyin priority update to v$PINYIN_PRIORITY_VERSION")
         }
         super.onCreate()
         decorView = window.window!!.decorView
@@ -2033,10 +2064,14 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
      *   SpellEnabled=False  — 关闭英文候选词处理
      *   SymbolsEnabled=False — 关闭符号候选词查询
      *   Number of sentence=1 — Viterbi 解码只保留最优路径
+     *   VAsQuickphrase=False / QuickPhraseKey="" / QuickPhraseTriggerRegex 清空
+     *                       — 关闭快速输入的全部触发方式
      */
     private suspend fun FcitxAPI.applyPinyinPerfConfig() {
         try {
-            val current = getImConfig("pinyin")
+            // getImConfig 返回 { cfg, desc }，配置值位于 cfg 子树中
+            val raw = getImConfig("pinyin")
+            val current = raw.findByName("cfg") ?: raw
             val updates = mapOf(
                 "Prediction" to "False",
                 "PredictionSize" to "5",
@@ -2044,15 +2079,86 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
                 "SpellEnabled" to "False",
                 "SymbolsEnabled" to "False",
                 "Number of sentence" to "1",
-                "VAsQuickphrase" to "False"
+                "VAsQuickphrase" to "False",
+                // 清空分号触发快速输入（Key 为空表示 None）
+                "QuickPhraseKey" to ""
             )
             updates.forEach { (key, value) ->
                 current.getOrCreate(key).value = value
             }
+            // 清空正则触发列表（`. / @` 结尾、`www.` 开头等都会触发快速输入）。
+            // 列表类型必须清空 subItems，只改 value 不会生效。
+            current.getOrCreate("QuickPhraseTriggerRegex").apply {
+                value = ""
+                subItems = emptyArray()
+            }
             setImConfig("pinyin", current)
-            Timber.i("[IMS] applyPinyinPerfConfig: applied ${updates.size} perf settings to pinyin")
+            Timber.i("[IMS] applyPinyinPerfConfig: applied ${updates.size} perf settings and cleared quickphrase trigger regex")
         } catch (e: Exception) {
             Timber.w("[IMS] applyPinyinPerfConfig: failed: ${e.message}")
+        }
+    }
+
+    /**
+     * 关闭快速输入（QuickPhrase）addon。
+     * quickphrase 的 addon 配置为 OnDemand=False，一旦启用就会常驻，
+     * 并在 PreInputMethod 阶段拦截按键写入 buffer（Escape 退出、Return 提交），
+     * 表现为输入法上方出现“快速输入”框。这里通过全局配置的 DisabledAddons 直接禁用。
+     */
+    private suspend fun FcitxAPI.disableQuickPhraseAddon() {
+        try {
+            val addonList = addons()
+            val target = addonList.firstOrNull { it.uniqueName == "quickphrase" }
+            if (target == null) {
+                Timber.i("[IMS] disableQuickPhraseAddon: quickphrase addon not present, skip")
+                return
+            }
+            if (!target.enabled) {
+                Timber.i("[IMS] disableQuickPhraseAddon: already disabled")
+                return
+            }
+            setAddonState(arrayOf("quickphrase"), booleanArrayOf(false))
+            Timber.i("[IMS] disableQuickPhraseAddon: quickphrase disabled")
+        } catch (e: Exception) {
+            Timber.w("[IMS] disableQuickPhraseAddon: failed: ${e.message}")
+        }
+    }
+
+    /**
+     * 让拼音优先：把 pinyin 移到启用输入法列表首位，并切换为当前输入法。
+     * 仅在 pinyin 已启用且不在首位时调整，避免覆盖用户自定义的输入法顺序。
+     *
+     * 说明：fcitx 输入法组中下标 0 是“未激活/键盘”状态下使用的输入法。
+     * 把 pinyin 放到首位后，Android 侧同步的 subtype 顺序也会以 pinyin 开头，
+     * 系统首次绑定/选择 subtype 时 `activateIme("pinyin")` 会命中下标 0，
+     * 从而默认使用拼音输入法，`English`（keyboard-us）退到第二位。
+     */
+    private suspend fun FcitxAPI.applyPinyinPriority(): Boolean {
+        try {
+            val enabled = enabledIme()
+            if (enabled.isEmpty()) {
+                Timber.i("[IMS] applyPinyinPriority: no enabled ime, skip")
+                return false
+            }
+            val pinyin = enabled.firstOrNull { it.uniqueName == "pinyin" }
+            if (pinyin == null) {
+                Timber.i("[IMS] applyPinyinPriority: pinyin not enabled, skip")
+                return false
+            }
+            var reordered = false
+            if (enabled.first().uniqueName != "pinyin") {
+                val newOrder = arrayOf(pinyin) + enabled.filter { it.uniqueName != "pinyin" }
+                setEnabledIme(newOrder.map { it.uniqueName }.toTypedArray())
+                reordered = true
+                Timber.i("[IMS] applyPinyinPriority: pinyin moved to front")
+            } else {
+                Timber.i("[IMS] applyPinyinPriority: pinyin already first")
+            }
+            activateIme("pinyin")
+            return reordered
+        } catch (e: Exception) {
+            Timber.w("[IMS] applyPinyinPriority: failed: ${e.message}")
+            return false
         }
     }
 

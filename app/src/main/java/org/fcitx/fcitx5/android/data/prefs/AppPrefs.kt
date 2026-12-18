@@ -37,6 +37,10 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val needNotifications = bool("need_notifications", true)
         // 记录已应用的 pinyin 性能配置版本，用于在升级时强制重新写入优化配置
         val pinyinPerfConfigVersion = int("pinyin_perf_config_version", 0)
+        // 拼音置顶迁移版本：把 pinyin 调整到启用输入法列表首位并设为当前输入法
+        val pinyinPriorityVersion = int("pinyin_priority_version", 0)
+        // 关闭快速输入迁移版本：禁用 quickphrase addon 并清空快速输入编辑器数据
+        val quickPhraseCleanupVersion = int("quickphrase_cleanup_version", 0)
     }
 
     inner class Advanced : ManagedPreferenceCategory(R.string.advanced, sharedPreferences) {
