@@ -312,12 +312,11 @@ sealed class ConfigDescriptor<T, U> : Parcelable {
                             raw.description,
                             raw.defaultValue
                         )
-                        ConfigType.TyExternal -> ConfigExternal(
-                            raw.name,
-                            raw.description,
-                            raw.tooltip,
-                            raw.findByName("External")?.value,
-                            when (raw.name) {
+                        ConfigType.TyExternal -> {
+                            val uri = raw.findByName("External")?.value
+                            // 优先按选项名匹配；若名称未命中（不同 fcitx 版本/插件可能使用不同名字），
+                            // 再按 External URI 兜底识别，避免出现“未实现类型 'External'”。
+                            val knownType = when (raw.name) {
                                 "DictManager" -> ConfigExternal.ETy.PinyinDict
                                 "Punctuation" -> ConfigExternal.ETy.Punctuation
                                 "QuickPhrase", "Editor" -> ConfigExternal.ETy.QuickPhrase
@@ -326,9 +325,30 @@ sealed class ConfigDescriptor<T, U> : Parcelable {
                                 "CustomPhrase" -> ConfigExternal.ETy.PinyinCustomPhrase
                                 "UserDataDir" -> ConfigExternal.ETy.RimeUserDataDir
                                 "AndroidTable" -> ConfigExternal.ETy.AndroidTable
-                                else -> null
+                                else -> when {
+                                    uri?.contains("/config/addon/quickphrase") == true ->
+                                        ConfigExternal.ETy.QuickPhrase
+                                    uri?.contains("/config/addon/pinyin/dictmanager") == true ->
+                                        ConfigExternal.ETy.PinyinDict
+                                    uri?.contains("/config/addon/pinyin/customphrase") == true ->
+                                        ConfigExternal.ETy.PinyinCustomPhrase
+                                    uri?.contains("/config/addon/punctuation") == true ->
+                                        ConfigExternal.ETy.Punctuation
+                                    uri?.contains("/config/addon/chttrans") == true ->
+                                        ConfigExternal.ETy.Chttrans
+                                    uri?.contains("/config/addon/table") == true ->
+                                        ConfigExternal.ETy.TableGlobal
+                                    else -> null
+                                }
                             }
-                        )
+                            ConfigExternal(
+                                raw.name,
+                                raw.description,
+                                raw.tooltip,
+                                uri,
+                                knownType
+                            )
+                        }
                     }
                 }
 

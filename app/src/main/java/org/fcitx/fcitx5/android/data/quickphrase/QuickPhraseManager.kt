@@ -9,6 +9,7 @@ import org.fcitx.fcitx5.android.core.data.DataManager
 import org.fcitx.fcitx5.android.utils.appContext
 import org.fcitx.fcitx5.android.utils.errorRuntime
 import org.fcitx.fcitx5.android.utils.withTempDir
+import timber.log.Timber
 import java.io.File
 import java.io.InputStream
 
@@ -18,9 +19,39 @@ object QuickPhraseManager {
         DataManager.dataDir, "usr/share/fcitx5/data/quickphrase.d"
     )
 
-    private val customQuickPhraseDir = File(
-        appContext.getExternalFilesDir(null)!!, "data/data/quickphrase.d"
-    ).also { it.mkdirs() }
+    // 外部存储可能在 Direct Boot / 开机阶段尚未挂载，此时降级到内部存储，
+    // 避免 getExternalFilesDir(null)!! 抛异常导致启动失败。
+    private val customQuickPhraseDir: File
+        get() {
+            val base = runCatching { appContext.getExternalFilesDir(null) }.getOrNull()
+                ?: appContext.filesDir
+            return File(base, "data/data/quickphrase.d").also { it.mkdirs() }
+        }
+
+    /**
+     * 清空“快速输入编辑器”的全部内容：
+     * - 内置 quickphrase.d 文件（由 DataManager 同步到 dataDir）
+     * - 用户自定义 quickphrase.d 文件及其覆盖/禁用文件
+     * - 旧的单个 QuickPhrase.mb 数据文件（若存在）
+     */
+    fun clearAll() {
+        runCatching {
+            builtinQuickPhraseDir.listFiles()?.forEach { it.deleteRecursively() }
+        }.onFailure {
+            Timber.w(it, "QuickPhraseManager.clearAll: failed to clear builtin quickphrase")
+        }
+        runCatching {
+            customQuickPhraseDir.listFiles()?.forEach { it.deleteRecursively() }
+        }.onFailure {
+            Timber.w(it, "QuickPhraseManager.clearAll: failed to clear custom quickphrase")
+        }
+        runCatching {
+            File(DataManager.dataDir, "usr/share/fcitx5/data/QuickPhrase.mb").delete()
+            customQuickPhraseDir.parentFile?.resolve("QuickPhrase.mb")?.delete()
+        }.onFailure {
+            Timber.w(it, "QuickPhraseManager.clearAll: failed to clear legacy QuickPhrase.mb")
+        }
+    }
 
     fun listQuickPhrase(): List<QuickPhrase> {
         val builtin = listDir(builtinQuickPhraseDir) { file ->
